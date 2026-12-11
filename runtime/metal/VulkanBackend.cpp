@@ -390,11 +390,15 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
 
   VkMemoryRequirements requirements;
   vkGetBufferMemoryRequirements(device, allocation->buffer, &requirements);
+  // Shared memory maps for the host. On a discrete card a host-cached type is
+  // system RAM across the bus, so Shared there prefers VRAM through the BAR;
+  // unified devices keep the host-cached type.
+  const bool discrete = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
   const uint32_t type =
       storage == BufferStorage::Shared
           ? memoryType(requirements.memoryTypeBits,
                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+                       discrete ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
           : memoryType(requirements.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   // An Addressed buffer's device address must leave the page index's low
   // bits free (SPLASH_KV_PAGE_INDEX_BITS; ops/PageStorage.cpp checks). A
@@ -425,10 +429,10 @@ std::shared_ptr<vk::Allocation> VulkanImpl::allocate(uint64_t bytes, BufferStora
              << (allocatedBytes >> 20) << " MiB live, " << allocCount << " allocs";
         writeStderrLine(line.str());
       }
-      // A device-local request on a card whose local heap cannot hold the plan
-      // still runs from a host-visible heap: the GPU reads it over the bus and
-      // the buffer maps like a Shared one, only slower.
-      if (storage != BufferStorage::Shared && allocateInfo.memoryTypeIndex == type) {
+      // A request for device-local memory its heap cannot hold (Private, or
+      // Shared on a discrete card) still runs from a host-visible heap: the GPU
+      // reads it over the bus and the buffer maps like a Shared one, only slower.
+      if (allocateInfo.memoryTypeIndex == type) {
         try {
           const uint32_t spill = memoryType(
               requirements.memoryTypeBits,
