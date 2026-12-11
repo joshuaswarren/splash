@@ -8,7 +8,11 @@
 #include "model/SparseRowStore.hpp"
 #include "model/VisionLoader.hpp"
 
+#if defined(__APPLE__)
 #include <sys/sysctl.h>
+#else
+#include <sys/utsname.h>
+#endif
 
 #include <array>
 #include <functional>
@@ -56,11 +60,6 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_6MoeLayout &l
   return loadQwen3_6MoeWeights(backend, layout, files);
 }
 
-TargetWeights readTarget(metal::MetalBackend &backend, const Qwen4ExpLayout &layout,
-                         const QwenTargetFiles &files) {
-  return loadQwen4ExpWeights(backend, layout, files);
-}
-
 TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout, const QwenTargetFiles &files) {
   return loadFlintWeights(backend, layout, files);
 }
@@ -68,6 +67,19 @@ TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout
 TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout &layout,
                          const QwenTargetFiles &files) {
   return loadInkling2LoopWeights(backend, layout, files);
+}
+
+// A family's target, and a looped Qwen4's with its adapter.
+template <class Layout>
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
+                         const QwenTargetFiles &files) {
+  return readTarget(backend, layout, files);
+}
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
+                         const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {
+  std::optional<Qwen4LoopFiles> adapter;
+  if (descriptor.loopAdapter) adapter.emplace(backend, images, *descriptor.loopAdapter, layout);
+  return loadQwen4ExpWeights(backend, layout, files, adapter ? &*adapter : nullptr);
 }
 
 } // namespace
@@ -106,12 +118,12 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Safetensors: {
           SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
                                          options.weights);
-          return readTarget(backend, layout, std::ref(loader));
+          return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
                                   experts, options.weights);
-          return readTarget(backend, layout, std::ref(loader));
+          return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         }
         throw std::invalid_argument("unknown target source");
@@ -167,11 +179,22 @@ LoadedModel loadModel(metal::MetalBackend &backend,
 std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPages,
                          const QwenStateStorage &stateStorage, const ops::ExecutionPlans &operators,
                          const metal::MetalBackend &backend, std::string_view buildId) {
-  // The macOS version and build, as the kernel names them.
+  // The OS version and build, as the kernel names them.
   const auto kernel = [](const char *name) {
+#if defined(__APPLE__)
     std::array<char, 64> value{};
     size_t size = value.size();
     return sysctlbyname(name, value.data(), &size, nullptr, 0) ? std::string() : std::string(value.data());
+#else
+    // utsname carries release and version; a name that maps to neither is
+    // empty, as a missing sysctl reads.
+    utsname system{};
+    if (uname(&system)) return std::string();
+    const std::string_view wanted(name);
+    if (wanted == "kern.osproductversion") return std::string(system.release);
+    if (wanted == "kern.osversion") return std::string(system.version);
+    return std::string();
+#endif
   };
   const ExpertStoreStats experts = model.expertStore() ? model.expertStore()->stats() : ExpertStoreStats{};
   const SparseRowStore *table = model.streamedTable();

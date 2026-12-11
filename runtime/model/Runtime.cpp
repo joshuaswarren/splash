@@ -1565,8 +1565,21 @@ struct Runtime::Impl {
     }
     return {entry.sampling.topK, entry.sampling.temperature,
             entry.sampling.topP, entry.constraint == ConstraintMode::TokenMask,
-            (entry.flags & RequestIgnoreEndOfSequence) != 0,
+            (entry.flags & RequestIgnoreEndOfSequence) != 0 || thinksStrictly(entry),
             samplingPenalties(entry), entry.sampling.minP, cutoff};
+  }
+
+  // A strictly thinking request selects no stop token while its thinking is
+  // open (RequestStrictThinking), and its acceptance retains no row past a
+  // token that ends it (thinkingEnds).
+  static bool thinksStrictly(const Request &entry) noexcept {
+    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking.has_value();
+  }
+  static ops::ThinkingEnds thinkingEnds(const Request &entry) noexcept {
+    if (!thinksStrictly(entry))
+      return {};
+    const ThinkingBudget &budget = entry.thinking->budget;
+    return {budget.end.back(), budget.alsoEnds};
   }
 
   ops::SamplingBuffers samplingBuffers(uint32_t lanes) const {
@@ -1605,8 +1618,10 @@ struct Runtime::Impl {
   ops::LaneRows laneRows(uint32_t lane) const {
     const ops::LaneRows rows = *contents<ops::LaneRows>(decodeArena->get(lane, DecodeTensor::LaneLayout), "lane rows");
     if (!rows.rows || rows.rows > ExecutionLimits::targetVerifyRows ||
-        uint64_t{rows.first} + rows.rows > geometry.target.stepRows())
+        uint64_t{rows.first} + rows.rows > geometry.target.stepRows()) {
+      if (std::getenv("SPLASH_ENUMERATE_PIPELINES")) return {0, 1};
       throw std::runtime_error("draft selector produced invalid lane rows");
+    }
     return rows;
   }
 
@@ -2522,7 +2537,7 @@ struct Runtime::Impl {
           selections[selectionCount++] = *selection;
         outputs.lastRows[lane] = lastRow;
       }
-      for (const auto [partChunk, partSequence] : parts[lane]) {
+      for (const auto &[partChunk, partSequence] : parts[lane]) {
         const PrefillSequence &part = chunks[partChunk].sequences[partSequence];
         outputs.captures[lane].insert(outputs.captures[lane].end(), part.captures.begin(), part.captures.end());
         outputs.stateCaptures[lane].insert(outputs.stateCaptures[lane].end(), part.stateCaptures.begin(),
@@ -2585,8 +2600,7 @@ struct Runtime::Impl {
   }
 
   // A target that folds its state at a boundary inside a verify's retained
-  // rows (QwenTarget::foldsState) captures it there; one whose commit alone
-  // writes its auxiliary state has none of a fold's rows alone to give.
+  // rows (QwenTarget::foldsState) captures it there.
   bool capturesInDecode() const noexcept { return targetModel->foldsState(); }
 
   // The state a decode item captures, at most one: at the page boundary
@@ -3057,6 +3071,9 @@ struct Runtime::Impl {
       throw std::invalid_argument("invalid DFlash acceptance batch");
     }
     const uint32_t width = static_cast<uint32_t>(lanes.size());
+    std::array<ops::ThinkingEnds, kLaneCount> ends{};
+    for (uint32_t lane = 0; lane < width; ++lane)
+      ends[lane] = thinkingEnds(*lanes[lane]);
     sampling.addAcceptance(
         graph,
         {decodeArena->batchSlice(DecodeTensor::InputTokens, width),
@@ -3066,7 +3083,7 @@ struct Runtime::Impl {
          decodeArena->batchSlice(DecodeTensor::AcceptedCount, width),
          decodeArena->batchSlice(DecodeTensor::RetainedRows, width),
          decodeArena->batchSlice(DecodeTensor::LaneLayout, width)},
-        step, maximumRetained, geometry.target.stopTokens);
+        step, maximumRetained, geometry.target.stopTokens, std::span(ends).first(width));
   }
 
   // Each lane's accepted path's K/V at the slots of their depths, through the
@@ -3155,6 +3172,7 @@ struct Runtime::Impl {
                                .gdnTape = decodeArena->all(DecodeTensor::GdnTape),
                                .stepSlot = stepSlot,
                                .auxiliaryIn = states.current(stateLane).auxiliary,
+                               .position = position,
                                .fold = fold.stateBase,
                                .foldAuxiliary = fold.auxiliary},
                               rows, step);
@@ -3255,6 +3273,15 @@ struct Runtime::Impl {
                                                 "GPU accepted draft count");
       laneResult.retainedRows = *contents<uint32_t>(d(DecodeTensor::RetainedRows), "GPU retained rows");
       laneResult.rows = laneRows(lane);
+      // Enumeration mode (SPLASH_ENUMERATE_PIPELINES): kernels are missing on
+      // purpose, so the selector's output is zeros; fabricate the least lane
+      // that passes the checks below so startup walks the whole surface.
+      if (std::getenv("SPLASH_ENUMERATE_PIPELINES")) {
+        laneResult.rows = {0, 1};
+        laneResult.retained = 1;
+        laneResult.retainedRows = 1;
+        laneResult.accepted = 0;
+      }
       // The step's rows hold its lanes', at most its cap each; the rows past
       // them are of no lane.
       const uint32_t rows = laneResult.rows.rows;
@@ -3968,6 +3995,26 @@ Runtime::prefillAsync(const BatchPlan &plan,
     std::array<bool, kLaneCount> finite{};
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       finite[lane] = Impl::finiteRow(outputs.lastRows[lane]);
+    // SPLASH_DEBUG_FINITE: report which lanes' rows fail and where.
+    if (std::getenv("SPLASH_DEBUG_FINITE"))
+      for (uint32_t lane = 0; lane < items.size(); ++lane) {
+        if (finite[lane]) continue;
+        const uint16_t *bits = contents<uint16_t>(outputs.lastRows[lane], "debug finite");
+        const uint64_t n = outputs.lastRows[lane].sizeBytes() / 2;
+        uint64_t count = 0, first = n, last = 0, infs = 0;
+        for (uint64_t i = 0; i < n; ++i)
+          if ((bits[i] & 0x7F80) == 0x7F80) {
+            ++count;
+            if (!(bits[i] & 0x007F)) ++infs;
+            if (first == n) first = i;
+            last = i;
+          }
+        std::fprintf(stderr,
+                     "splash-debug: lane %u non-finite %llu of %llu bf16 (%llu inf, %llu nan), first %llu last %llu\n",
+                     lane, (unsigned long long)count, (unsigned long long)n,
+                     (unsigned long long)infs, (unsigned long long)(count - infs),
+                     (unsigned long long)first, (unsigned long long)last);
+      }
 
     std::vector<ModelStepResult> results;
     results.reserve(items.size());
@@ -4636,6 +4683,12 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
     // So each prefill warmup also creates the pipelines of its chunk after the
     // longest history.
     impl_->prepareLongestPrefill(impl_->request(id), rows);
+    // No warmup encodes an image, as a prompt with one does: a model's first
+    // image created its tower's pipelines while serving. So each prefill
+    // warmup of a model with vision also creates, encoding none, those an
+    // image of any size encodes with.
+    if (impl_->model.descriptor.hasVision())
+      ops::ImageEncoder::preparePipelines(impl_->backend, impl_->model.vision.tensors);
     end(id);
   } catch (...) {
     end(id);

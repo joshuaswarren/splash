@@ -1,6 +1,8 @@
 #include "model/SsdReaders.hpp"
 
+#if defined(__APPLE__)
 #include <pthread/qos.h>
+#endif
 
 #include <algorithm>
 #include <stdexcept>
@@ -19,8 +21,8 @@ void SsdReaders::Batch::end(size_t index, std::exception_ptr failure) {
   }
   ends_[index].store(true, std::memory_order_release);
   const size_t done = done_.fetch_add(1, std::memory_order_acq_rel) + 1;
-  // stop() may lower the limit to the tasks taken after this check; it then
-  // finds them all done itself.
+  // halt() may lower the limit to the tasks taken after this check; it then
+  // wakes the waiters itself.
   if (done != limit_.load(std::memory_order_acquire)) return;
   if (done == count_ && ended_) ended_(*this);
   {
@@ -112,8 +114,17 @@ std::shared_ptr<SsdReaders::Batch> SsdReaders::start(size_t count, Task task, un
 void SsdReaders::halt(Batch &batch) {
   // A halted batch keeps the tasks taken before.
   const size_t taken = batch.next_.exchange(batch.count_, std::memory_order_acq_rel);
-  batch.limit_.store(std::min({taken, batch.count_, batch.limit_.load(std::memory_order_acquire)}),
-                     std::memory_order_release);
+  {
+    // The last task taken may have ended against the old limit and woken no
+    // one, so the waiters are woken here. The add to done_ orders the lower
+    // limit with each task's count: a task counted after it reads the lower
+    // limit, and one counted before it is seen by the waiters woken here.
+    const std::lock_guard lock(batch.mutex_);
+    batch.limit_.store(std::min({taken, batch.count_, batch.limit_.load(std::memory_order_acquire)}),
+                       std::memory_order_release);
+    batch.done_.fetch_add(0, std::memory_order_acq_rel);
+  }
+  batch.changed_.notify_all();
 }
 
 void SsdReaders::stop(Batch &batch) {
@@ -191,7 +202,9 @@ void SsdReaders::work(const std::shared_ptr<Batch> &batch, bool background) {
 
 void SsdReaders::readerLoop() {
   // A step waits on their reads.
+#if defined(__APPLE__)
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
   std::unique_lock lock(mutex_);
   for (;;) {
     std::shared_ptr<Batch> batch;
